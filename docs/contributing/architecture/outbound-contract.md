@@ -456,8 +456,9 @@ Internal metadata does not become an extra field accepted by strict policy decod
 
 | Boundary | Contract |
 | --- | --- |
-| Public policy read | Return the existing policy shape and a strong ETag identifying its persisted revision. |
-| Conditional public replacement | Evaluate `If-Match` under the update lock; a false precondition returns 412 before applying the candidate. |
+| Cloud policy read | Return the committed policy snapshot with its policy type and revision in the body. |
+| Standalone Serve policy read | Return the policy body and a strong ETag identifying its persisted revision. |
+| Conditional standalone Serve replacement | Evaluate `If-Match` under the update lock. A false precondition returns 412 before applying the candidate. |
 | Internal replacement | Compare the expected current revision under the existing ownership lock, then apply the complete candidate snapshot. |
 | Applied acknowledgement | Identify the exact installed candidate; missing, malformed, stale, or mismatched identity is not success. |
 | Live status | Distinguish persisted revision, observed applied revision when available, and an explicit application state. |
@@ -471,7 +472,7 @@ Example: connection A captures `rev-a`, which permits `api.example.com` through 
 A conditional replacement installs `rev-b`, which permits only `updates.example.com`.
 Later `api.example.com` connections are rejected before dialing, while A retains its original snapshot.
 
-An update carrying stale `If-Match: "rev-a"` receives 412 without application.
+Standalone Serve returns 412 without application when an update carries stale `If-Match: "rev-a"`.
 
 ## Application and recovery
 
@@ -574,7 +575,7 @@ A newly requested unconditional complete replacement may use the observed revisi
 The existing unconditional setter retains its old-backend path only while no versioned control metadata exists.
 A versioned call, or a Box already using versioned state, cannot silently fall back to that path.
 
-### Revision-aware REST transport
+### Internal revision-aware REST transport
 
 The Rust REST backend carries `outbound_snapshot`, `outbound_status`, and conditional replacement through the same typed NetworkHandle API.
 The policy GET decodes user policy and one strong ETag; the separate status GET retains durable/live comparison and pending evidence.
@@ -826,22 +827,21 @@ It combines real transactions and HTTP with a controlled Runner peer; it does no
 A real PostgreSQL trigger rejects final publication after the Runner ACK to exercise restoration and failed-restoration intent.
 Socket loss and pending/uncertain readback checks distinguish matching revisions from completed application.
 
-#### Complete policy reads
+#### Cloud policy reads
 
 Apply pre-deploy migration `AddCompleteOutboundControl1795096800000` before deploying complete-policy readers.
 The nullable `completeOutboundControl` column carries committed and pending complete policy separately from the legacy projection.
 Downgrade locks the Box table and refuses while any complete record remains, including a protected policy with empty lists.
 
-The organization-scoped `GET /v1/{org}/boxes/{boxId}/network/outbound/complete` returns the committed snapshot with a strong revision ETag.
-A pending replacement returns the committed predecessor. A pending first create returns `outbound_pending` with no policy ETag.
+The organization-scoped `GET /v1/{org}/boxes/{boxId}/network/outbound` returns the committed snapshot with its revision in the body.
+A pending replacement returns the committed predecessor. A pending first create returns `409 outbound_pending`.
 
-Existing Boxes without complete control metadata return their legacy revision and an empty deny list from the complete resource.
-The legacy outbound routes refuse protected Boxes. Legacy replacement checks this condition under the same row lock used to reserve changes.
+An ordinary Box returns `policy_type: legacy`, its legacy revision, and an empty deny list. During promotion or restoration, the committed type stays legacy until a complete policy commits. Write ownership protects the Box as soon as the complete coordinator reserves an operation.
 
-The companion `GET /network/outbound/complete/status` reports pending intent without sending a Runner request.
+The companion `GET /network/outbound/status` reports pending intent without sending a Runner request.
 Without pending intent, Cloud compares the exact policy and revision from its primary with the Runner's durable and live observations.
 
-An unavailable Runner or a disagreement yields `uncertain`. A reservation or change in owner or snapshot during readback invalidates that observation.
+An unavailable Runner or a disagreement yields `uncertain`. A reservation or change in owner or snapshot during readback invalidates that observation. Both Cloud reads are private and non-cacheable.
 
 REST Box detail, list, create, start, and stop responses read network metadata from the primary for the authorized organization.
 For protected Boxes the default response omits `network`. Requests with `X-BoxLite-Source: dashboard` still receive the inbound setting and show outbound as unavailable.
@@ -931,10 +931,13 @@ Drain migration selects legacy Boxes, and its exporter and importer recheck prot
 
 #### Hosted replacement and rebuild
 
-Send `PUT /api/v1/{org}/boxes/{boxId}/network/outbound/complete` with a complete policy such as
-`{"mode":"enabled","allow_net":["example.com:443"],"deny_net":[]}`.
-The route requires Box write access and a running Box. An optional strong `If-Match` checks
-the committed revision, and a pending replacement returns 409 until recovery completes.
+Send `PUT /api/v1/{org}/boxes/{boxId}/network/outbound` with
+`{"policy_version":2,"mode":"enabled","allow_net":["example.com:443"],"deny_net":[]}`
+to replace the complete policy. The route requires Box write access and a running Box.
+
+While an intent or finalization owns the Box, another versioned write returns
+`409 outbound_replace_busy` before reservation. The same idempotency key can retry
+after ownership clears. Uncertain dispatch or commit fences that key.
 
 ```mermaid
 sequenceDiagram
@@ -1004,15 +1007,13 @@ Restore a superseded migration baseline with its matching release. An incompatib
 
 ### Public Cloud control resources
 
-Public policy GET returns the existing policy object with a strong revision ETag; status GET returns completion metadata separately.
-Policy PUT retains its complete-replacement body and accepts optional HTTP `If-Match`, including strong tag lists and wildcard matching.
-The coordinator allocates candidate revisions; caller-supplied internal candidate headers are rejected.
+Policy GET returns a typed snapshot with allow and deny lists, revision, and forwarding admission.
+An unversioned PUT keeps the legacy mode and allowlist response and returns `complete_policy_required` for a protected Box.
+Numeric `policy_version: 2` selects complete replacement and returns the committed snapshot.
 
-Public lists ignore empty elements; an empty list matches no revision, while weak tags never satisfy strong comparison.
-Wildcard stands alone, and the complete field is validated before any matching tag can authorize a mutation.
-Only HTTP SP and HTAB count as surrounding whitespace, including on internal single-revision control resources.
-
-These rules follow [RFC 9110 list parsing and whitespace](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6).
+The coordinator chooses the candidate revision and checks it against Runner evidence.
+Cloud rejects `If-Match` and `X-Boxlite-Outbound-Revision` before idempotency replay lookup.
+Standalone Serve supports `If-Match` on its legacy replacement route and uses explicit revision metadata on its internal snapshot route.
 
 Reads require organization membership; writes also require the existing Box write permission.
 Status describes control-state agreement and does not probe destination connectivity.

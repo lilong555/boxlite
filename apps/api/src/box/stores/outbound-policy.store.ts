@@ -5,6 +5,7 @@ import { Runner } from '../entities/runner.entity'
 import { RunnerState } from '../enums/runner-state.enum'
 import { CompleteOutboundControlRecord, OutboundControlRecord } from '../entities/outbound-control-record'
 import {
+  completeLegacySnapshot,
   CompleteOutboundSnapshot,
   OutboundSnapshot,
   validCompleteOutboundSnapshot,
@@ -156,8 +157,20 @@ export function completeOutboundRecord(box: Box): CompleteOutboundControlRecord 
 export function persistedCompleteOutbound(box: Box): CompleteOutboundSnapshot | null {
   const control = completeOutboundRecord(box)
   if (control) return control.committed
-  const legacy = persistedOutbound(box)
-  return { revision: legacy.revision, admission: 'legacy', policy: { ...legacy.policy, deny_net: [] } }
+  return completeLegacySnapshot(persistedOutbound(box))
+}
+
+export type CloudOutboundSnapshot = CompleteOutboundSnapshot & { policy_type: 'legacy' | 'complete' }
+
+export function persistedCloudOutbound(box: Box): CloudOutboundSnapshot | null {
+  const snapshot = persistedCompleteOutbound(box)
+  if (!snapshot) return null
+  const control = box.completeOutboundControl
+  const protectedCommit =
+    control &&
+    (control.pending?.kind !== 'replace' || control.pending.previousProtected) &&
+    (control.finalization?.retainProtection ?? true)
+  return { ...snapshot, policy_type: protectedCommit ? 'complete' : 'legacy' }
 }
 
 export function pendingCompleteOutboundRevision(box: Box): string | undefined {

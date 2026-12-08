@@ -14,6 +14,7 @@ import {
   Body,
   Param,
   Query,
+  Header,
   HttpCode,
   UseGuards,
   UsePipes,
@@ -44,9 +45,8 @@ import { Box } from '../box/entities/box.entity'
 import { BoxDto } from '../box/dto/box.dto'
 import { NetworkInfoResponseDto } from '../box/dto/network-info.dto'
 import type { BoxNetworkProjection } from '../box/repositories/box.repository'
-import { outboundRecord } from '../box/stores/outbound-policy.store'
 import { validCompleteOutboundPolicy } from '../box/runner-adapter/outbound-control'
-import { outboundPrecondition } from './outbound-precondition'
+import { OutboundRevisionHeaderGuard } from './outbound-revision-header.guard'
 import { BoxState } from '../box/enums/box-state.enum'
 import { BoxDesiredState } from '../box/enums/box-desired-state.enum'
 import { BoxResponseDto, ListBoxesResponseDto } from './dto/box-response.dto'
@@ -62,6 +62,7 @@ import { Context } from '../common/context/context'
 import { BoxPageQuery } from './dto/box-page-query.dto'
 
 const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const boxBodyValidation = new ReplayValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true })
 
 // Spec-first surface: the contract is openapi/box.openapi.yaml, not the
 // generated product spec (which `:prefix` routes would render invalid).
@@ -84,7 +85,7 @@ const CHECKPOINT_BOX_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 //
 // `whitelist` alone only strips unknown fields; `forbidNonWhitelisted` is what
 // turns a stripped field into a 400. Both are required.
-@UsePipes(new ReplayValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: true }))
+@UsePipes(boxBodyValidation)
 @ApiBearerAuth()
 export class BoxliteBoxController {
   private readonly logger = new Logger(BoxliteBoxController.name)
@@ -427,112 +428,71 @@ export class BoxliteBoxController {
   }
 
   @Get(':boxId/network/outbound')
+  @Header('Cache-Control', 'private, no-store')
   async getOutboundNetwork(
-    @AuthContext() authContext: OrganizationAuthContext,
-    @Param('boxId') boxId: string,
-    @Res({ passthrough: true }) response: Response,
-  ): Promise<OutboundNetworkSpecDto> {
-    const snapshot = await this.boxService.getOutboundNetwork(boxId, authContext.organizationId)
-    response.setHeader('ETag', `"${snapshot.revision}"`)
-    return snapshot.policy
-  }
-
-  @Get(':boxId/network/outbound/status')
-  async getOutboundStatus(@AuthContext() authContext: OrganizationAuthContext, @Param('boxId') boxId: string) {
-    return this.boxService.getOutboundStatus(boxId, authContext.organizationId)
-  }
-
-  @Get(':boxId/network/outbound/complete')
-  async getCompleteOutboundNetwork(
     @AuthContext() authContext: OrganizationAuthContext,
     @Param('boxId') boxId: string,
     @Res() response: Response,
   ): Promise<void> {
-    const snapshot = await this.boxService.getCompleteOutboundNetwork(boxId, authContext.organizationId)
-    response.setHeader('Cache-Control', 'private, no-store')
-    if (snapshot === null) {
-      // There is no representation validator for a policy that has not committed.
-      // End the response directly so Express does not generate a weak error-body ETag.
-      response
-        .status(409)
-        .type('json')
-        .end(
-          JSON.stringify({
-            statusCode: 409,
-            code: 'outbound_pending',
-            message: 'No complete outbound snapshot is committed',
-          }),
-        )
-      return
+    const snapshot = await this.boxService.getOutboundNetwork(boxId, authContext.organizationId)
+    // The committed revision is carried in the body. Avoid generating an Express ETag.
+    const body = snapshot ?? {
+      statusCode: 409,
+      error: 'Conflict',
+      code: 'outbound_pending',
+      message: 'No outbound policy is committed',
     }
-    response.setHeader('ETag', `"${snapshot.revision}"`)
-    response.json(snapshot)
+    response
+      .status(snapshot ? 200 : 409)
+      .type('json')
+      .end(JSON.stringify(body))
   }
 
-  @Get(':boxId/network/outbound/complete/status')
-  async getCompleteOutboundStatus(
-    @AuthContext() authContext: OrganizationAuthContext,
-    @Param('boxId') boxId: string,
-    @Res({ passthrough: true }) response: Response,
-  ) {
-    response.setHeader('Cache-Control', 'private, no-store')
-    return this.boxService.getCompleteOutboundStatus(boxId, authContext.organizationId)
-  }
-
-  @Put(':boxId/network/outbound/complete')
-  @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
-  @Audit({
-    action: AuditAction.UPDATE_NETWORK_SETTINGS,
-    targetType: AuditTarget.BOX,
-    targetIdFromRequest: (req) => req.params.boxId,
-  })
-  async updateCompleteOutboundNetwork(
-    @AuthContext() authContext: OrganizationAuthContext,
-    @Param('boxId') boxId: string,
-    @Body() body: unknown,
-    @Req() request: Request,
-    @Res({ passthrough: true }) response: Response,
-  ) {
-    if (request.headers['x-boxlite-outbound-revision'] !== undefined) {
-      throw new BadRequestException('Outbound candidate revisions are internal control metadata')
-    }
-    const matches = outboundPrecondition(request.headers['if-match'])
-    if (!validCompleteOutboundPolicy(body)) throw new BadRequestException('Invalid complete outbound policy')
-    const result = await this.boxService.setCompleteOutboundNetwork(boxId, body, authContext.organizationId, matches)
-    response.setHeader('Cache-Control', 'private, no-store')
-    response.setHeader('ETag', `"${result.revision}"`)
-    return result
+  @Get(':boxId/network/outbound/status')
+  @Header('Cache-Control', 'private, no-store')
+  async getOutboundStatus(@AuthContext() authContext: OrganizationAuthContext, @Param('boxId') boxId: string) {
+    return this.boxService.getOutboundStatus(boxId, authContext.organizationId)
   }
 
   @Put(':boxId/network/outbound')
+  @UseGuards(OutboundRevisionHeaderGuard)
+  @Header('Cache-Control', 'private, no-store')
   @RequiredOrganizationResourcePermissions([OrganizationResourcePermission.WRITE_BOXES])
-  @ApiResponse({ status: 200, type: OutboundNetworkSpecDto })
   @Audit({
     action: AuditAction.UPDATE_NETWORK_SETTINGS,
     targetType: AuditTarget.BOX,
     targetIdFromRequest: (req) => req.params.boxId,
     requestMetadata: {
-      body: (req: TypedRequest<OutboundNetworkSpecDto>) => ({ mode: req.body?.mode, allow_net: req.body?.allow_net }),
+      body: (req: TypedRequest<OutboundNetworkSpecDto & { policy_version?: number }>) =>
+        req.body?.policy_version === 2 ? undefined : { mode: req.body?.mode, allow_net: req.body?.allow_net },
     },
   })
   async updateOutboundNetwork(
     @AuthContext() authContext: OrganizationAuthContext,
     @Param('boxId') boxId: string,
-    @Body() dto: OutboundNetworkSpecDto,
-    @Req() request: Request,
-    @Res({ passthrough: true }) response: Response,
-  ): Promise<OutboundNetworkSpecDto> {
-    if (request.headers['x-boxlite-outbound-revision'] !== undefined) {
-      throw new BadRequestException('Outbound candidate revisions are internal control metadata')
+    @Body() body: unknown,
+  ) {
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw noEffect(new BadRequestException('Invalid outbound policy'))
     }
-    const matches = outboundPrecondition(request.headers['if-match'])
+    if ('policy_version' in body) {
+      const { policy_version, ...policy } = body
+      if (policy_version !== 2 || !validCompleteOutboundPolicy(policy)) {
+        throw noEffect(new BadRequestException('Invalid versioned outbound policy'))
+      }
+      const result = await this.boxService.setCompleteOutboundNetwork(boxId, policy, authContext.organizationId)
+      return { ...result, policy_type: 'complete' }
+    }
+
+    const dto = (await boxBodyValidation.transform(body, {
+      type: 'body',
+      metatype: OutboundNetworkSpecDto,
+    })) as OutboundNetworkSpecDto
     const box = await this.boxService.setOutboundNetwork(
       boxId,
       { mode: dto.mode, allow_net: dto.allow_net ?? [] },
       authContext.organizationId,
-      matches,
     )
-    response.setHeader('ETag', `"${outboundRecord(box).revision}"`)
     return { mode: box.outboundEnabled ? 'enabled' : 'disabled', allow_net: box.outboundAllowNet ?? [] }
   }
 

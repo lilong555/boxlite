@@ -126,11 +126,11 @@ import { requiresFreshBox } from '../utils/warm-pool-eligibility.util'
 import { SecretServerClient } from './secret-server-client'
 import { OutboundPolicy } from '../runner-adapter/network-policy'
 import {
+  completeLegacySnapshot,
   CompleteOutboundPolicy,
   RunnerOutboundControl,
   validCompleteOutboundPolicy,
 } from '../runner-adapter/outbound-control'
-import { OutboundPrecondition } from './outbound-policy.coordinator'
 import { isCuratedSelector, withoutRegistryProxy } from '../../image/utils/image-ref.util'
 import {
   AUTO_DELETE_DISABLED,
@@ -1603,30 +1603,30 @@ export class BoxService implements OnApplicationBootstrap {
     return this.boxRepository.readOutbound(box.id, organizationId)
   }
 
-  async getCompleteOutboundNetwork(boxIdOrName: string, organizationId: string) {
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
-    return this.boxRepository.readCompleteOutbound(box.id, organizationId)
-  }
-
   async getBoxNetworkProjections(ids: string[], organizationId: string) {
     return this.boxRepository.readNetworkProjections(ids, organizationId)
   }
 
-  async getCompleteOutboundStatus(boxIdOrName: string, organizationId: string) {
+  async getOutboundStatus(boxIdOrName: string, organizationId: string) {
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
-    return this.boxRepository.completeOutboundStatus(box.id, organizationId, async (current) =>
-      (await this.outboundControl(current)).completeStatus(),
-    )
+    return this.boxRepository.outboundStatus(box.id, organizationId, async (current) => {
+      const control = await this.outboundControl(current)
+      if (current.completeOutboundControl != null) return control.completeStatus()
+      const { persisted, observed, ...status } = await control.status()
+      return {
+        ...status,
+        persisted: completeLegacySnapshot(persisted),
+        observed: observed && {
+          snapshot: completeLegacySnapshot(observed),
+          application_state: observed.application_state,
+        },
+      }
+    })
   }
 
-  async setCompleteOutboundNetwork(
-    boxIdOrName: string,
-    policy: CompleteOutboundPolicy,
-    organizationId: string,
-    matches?: OutboundPrecondition,
-  ) {
+  async setCompleteOutboundNetwork(boxIdOrName: string, policy: CompleteOutboundPolicy, organizationId: string) {
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
-    return this.boxRepository.completeOutboundCoordinator().replace(box.id, organizationId, policy, matches)
+    return this.boxRepository.completeOutboundCoordinator().replace(box.id, organizationId, policy)
   }
 
   onApplicationBootstrap() {
@@ -1658,29 +1658,15 @@ export class BoxService implements OnApplicationBootstrap {
     }
   }
 
-  async getOutboundStatus(boxIdOrName: string, organizationId: string) {
-    const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
-    return this.boxRepository.outboundStatus(box.id, organizationId, (locked) => this.outboundControl(locked))
-  }
-
-  async setOutboundNetwork(
-    boxIdOrName: string,
-    policy: OutboundPolicy,
-    organizationId: string,
-    matches?: OutboundPrecondition,
-  ): Promise<Box> {
+  async setOutboundNetwork(boxIdOrName: string, policy: OutboundPolicy, organizationId: string): Promise<Box> {
     if (hasDisabledOutboundRules(policy.mode, policy.allow_net)) {
       throw new BadRequestError(DISABLED_OUTBOUND_RULES_ERROR)
     }
     const allowNet = this.resolveOutboundAllowNet(policy.allow_net) ?? []
     const box = await this.findOneByIdOrName(boxIdOrName, organizationId)
     const resolved = { ...policy, allow_net: allowNet }
-    return this.boxRepository.replaceOutbound(
-      box.id,
-      organizationId,
-      resolved,
-      (locked) => this.outboundControl(locked),
-      matches,
+    return this.boxRepository.replaceOutbound(box.id, organizationId, resolved, (locked) =>
+      this.outboundControl(locked),
     )
   }
 

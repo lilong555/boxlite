@@ -31,6 +31,7 @@ import { RunnerAdapterV0 } from '../runner-adapter/runnerAdapter.v0'
 import { RunnerState } from '../enums/runner-state.enum'
 import { BoxService } from '../services/box.service'
 import { Context } from '../../common/context/context'
+import { hasNoEffect } from '../../common/replay-no-effect'
 
 const describeIfDatabase = process.env.DB_HOST ? describe : describe.skip
 const schema = `outbound_${process.pid}_${randomUUID().replaceAll('-', '')}`
@@ -76,6 +77,15 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   let runtimePhase: 'confirmed' | 'pending' | 'uncertain'
   let coordinator: OutboundPolicyCoordinator
   let control: (box: Box) => Promise<RunnerOutboundControl>
+
+  function readCloudStatus() {
+    const service: BoxService = Object.assign(Object.create(BoxService.prototype), {
+      boxRepository: new BoxRepository(transport, { emit: jest.fn() } as never, {} as never),
+      runnerService: { findOne: async () => runner },
+      findOneByIdOrName: async () => box,
+    })
+    return service.getOutboundStatus(box.id, org)
+  }
 
   beforeAll(async () => {
     if (!['127.0.0.1', 'localhost', '::1'].includes(process.env.DB_HOST))
@@ -320,6 +330,23 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(persistedCompleteOutbound(await store.read(box.id, org))).toEqual(predecessor)
   })
 
+  it('marks a busy complete replacement as safe to replay', async () => {
+    const previous = persistedCompleteOutbound(await store.read(box.id, org))!
+    const pending = { ...completeIntent, kind: 'replace', incarnation: box.id, previousProtected: false } as const
+    const record = { version: 2, committed: previous, pending } as const
+    await primary.getRepository(Box).update(box.id, {
+      completeOutboundControl: record,
+      completeOutboundGeneration: pending.generation,
+    })
+
+    const coordinator = new CompleteOutboundCoordinator(store)
+    const error = await coordinator.replace(box.id, org, complete.policy).catch((cause) => cause)
+    expect(error).toMatchObject({ status: 409, message: 'An outbound operation is still pending' })
+    expect(hasNoEffect(error)).toBe(true)
+    expect(error).toMatchObject({ response: { code: 'outbound_replace_busy' } })
+    expect((await store.read(box.id, org)).completeOutboundControl).toEqual(record)
+  })
+
   it('does not read a pending first create as an installed complete policy', async () => {
     await primary.getRepository(Box).update(box.id, {
       completeOutboundControl: {
@@ -333,7 +360,8 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(() => persistedOutbound(pending)).toThrow('Box requires complete outbound control')
     const repository = new BoxRepository(primary, { emit: jest.fn() } as never, {} as never)
     const observe = jest.fn()
-    await expect(repository.completeOutboundStatus(box.id, org, observe)).resolves.toEqual({
+    await expect(repository.readOutbound(box.id, org)).resolves.toBeNull()
+    await expect(repository.outboundStatus(box.id, org, observe)).resolves.toEqual({
       persisted: null,
       runtime_persisted: null,
       observed: null,
@@ -644,7 +672,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   it('confirms only exact Cloud, durable Runtime, and live Runtime agreement', async () => {
     const repository = new BoxRepository(primary, { emit: jest.fn() } as never, {} as never)
     const readStatus = () =>
-      repository.completeOutboundStatus(box.id, org, async (row) => (await control(row)).completeStatus())
+      repository.outboundStatus(box.id, org, async (row) => (await control(row)).completeStatus())
     await primary.getRepository(Box).update(box.id, { completeOutboundControl: { version: 2, committed: complete } })
     const respondWith = (response: ServerResponse, installed: CompleteOutboundSnapshot) =>
       response.end(
@@ -656,7 +684,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       )
 
     await expect(readStatus()).resolves.toMatchObject({
-      persisted: complete,
+      persisted: { ...complete, policy_type: 'complete' },
       runtime_persisted: null,
       observed: null,
       application_state: 'uncertain',
@@ -666,7 +694,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       respondWith(response, different)
     }
     await expect(readStatus()).resolves.toMatchObject({
-      persisted: complete,
+      persisted: { ...complete, policy_type: 'complete' },
       runtime_persisted: different,
       application_state: 'uncertain',
     })
@@ -674,7 +702,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       respondWith(response, complete)
     }
     await expect(readStatus()).resolves.toMatchObject({
-      persisted: complete,
+      persisted: { ...complete, policy_type: 'complete' },
       runtime_persisted: complete,
       observed: { snapshot: complete },
       application_state: 'confirmed',
@@ -702,9 +730,9 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       )
     }
     await expect(
-      repository.completeOutboundStatus(box.id, org, async (row) => (await control(row)).completeStatus()),
+      repository.outboundStatus(box.id, org, async (row) => (await control(row)).completeStatus()),
     ).resolves.toEqual({
-      persisted: predecessor,
+      persisted: { ...predecessor, policy_type: 'complete' },
       runtime_persisted: null,
       observed: null,
       application_state: 'pending',
@@ -774,18 +802,25 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(writes).toHaveLength(1)
     expect(persistedOutbound(result)).toEqual(live)
     expect(outboundRecord(await store.read(box.id, org)).pending).toBeUndefined()
-    expect(await coordinator.status(box.id, org)).toMatchObject({
+    expect(await readCloudStatus()).toMatchObject({
       application_state: 'confirmed',
-      persisted: live,
-      runtime_persisted: live,
+      persisted: { revision: live.revision, policy_type: 'legacy', policy: { ...live.policy, deny_net: [] } },
+      runtime_persisted: { revision: live.revision, policy: { ...live.policy, deny_net: [] } },
     })
   })
 
   it.each(['before', 'after'] as const)('settles an owned replacement after a lost %s-COMMIT reply', async (fault) => {
     const coordinator = new CompleteOutboundCoordinator(store)
+    const repository = new BoxRepository(primary, { emit: jest.fn() } as never, {} as never)
     const requests: string[] = []
     const predecessor = persistedCompleteOutbound(await store.read(box.id, org))!
     let installed = predecessor
+    let failFinalization = fault === 'after'
+    async function expectBusy() {
+      const error = await coordinator.replace(box.id, org, complete.policy).catch((cause) => cause)
+      expect(error).toMatchObject({ status: 409, response: { code: 'outbound_replace_busy' } })
+      expect(hasNoEffect(error)).toBe(true)
+    }
     try {
       await enrollV0('fixture')
       completeCreatePeer = async (path, command, response) => {
@@ -812,6 +847,16 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
               generation: command.attempt.generation,
               candidate: command.attempt.candidate,
             })
+            await expect(repository.readOutbound(box.id, org)).resolves.toEqual({
+              ...predecessor,
+              policy_type: 'legacy',
+            })
+            await expect(readCloudStatus()).resolves.toMatchObject({
+              persisted: { ...predecessor, policy_type: 'legacy' },
+              application_state: 'pending',
+              pending_revision: command.attempt.candidate.snapshot.revision,
+            })
+            await expectBusy()
             installed = command.attempt.candidate.snapshot
             proxy.arm(fault)
             response.end(JSON.stringify({ outcome: 'applied', snapshot: installed }))
@@ -828,16 +873,21 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
           case 'finalize':
             expect(current.completeOutboundControl?.finalization?.attempt).toEqual(command.attempt)
             expect(persistedCompleteOutbound(current)).toEqual(installed)
+            await expect(repository.readOutbound(box.id, org)).resolves.toEqual({
+              ...installed,
+              policy_type: fault === 'before' ? 'legacy' : 'complete',
+            })
+            if (failFinalization) {
+              failFinalization = false
+              response.writeHead(503).end()
+              break
+            }
             response.end(JSON.stringify({ outcome: 'finalized', snapshot: installed }))
             break
           default:
             response.writeHead(500).end()
         }
       }
-      await expect(coordinator.replace(box.id, org, complete.policy, () => false)).rejects.toMatchObject({
-        status: 412,
-      })
-      expect(requests).toEqual([])
       const result = coordinator.replace(box.id, org, complete.policy)
       if (fault === 'before') {
         await expect(result).rejects.toMatchObject({ status: 503 })
@@ -845,6 +895,13 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       } else {
         await expect(result).resolves.toMatchObject({ admission: 'extended_ipv4', policy: complete.policy })
         expect(requests).toEqual(['prepare', 'apply', 'finalize'])
+        await expectBusy()
+        await expect(repository.readOutbound(box.id, org)).resolves.toEqual({
+          ...installed,
+          policy_type: 'complete',
+        })
+        await coordinator.recover(box.id, org)
+        expect(requests).toEqual(['prepare', 'apply', 'finalize', 'finalize'])
       }
       const resolved = await store.read(box.id, org)
       expect(persistedCompleteOutbound(resolved)).toEqual(installed)
@@ -860,16 +917,20 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
   it('exposes the persisted snapshot and guarded replacement through BoxRepository', async () => {
     const cache = { invalidate: jest.fn(), invalidateOrgId: jest.fn() }
     const repository = new BoxRepository(primary, { emit: jest.fn() } as never, cache as never)
-    expect((await repository.readOutbound(box.id, org)).revision).toBe('initial')
-    const result = await repository.replaceOutbound(
-      box.id,
-      org,
-      candidate.policy,
-      control,
-      (revision) => revision === 'initial',
-    )
+    await expect(repository.readOutbound(box.id, org)).resolves.toMatchObject({
+      revision: 'initial',
+      policy_type: 'legacy',
+    })
+    const result = await repository.replaceOutbound(box.id, org, candidate.policy, control)
     expect(persistedOutbound(result)).toEqual(live)
-    expect((await repository.outboundStatus(box.id, org, control)).application_state).toBe('confirmed')
+    expect((await readCloudStatus()).application_state).toBe('confirmed')
+    await primary.getRepository(Box).update(box.id, { state: BoxState.STOPPED, runnerId: null })
+    await expect(readCloudStatus()).resolves.toMatchObject({
+      persisted: { policy_type: 'legacy', revision: live.revision },
+      runtime_persisted: null,
+      observed: null,
+      application_state: 'uncertain',
+    })
     await expect(repository.readOutbound(box.id, randomUUID())).rejects.toThrow('Box not found')
   })
 
@@ -889,7 +950,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(durable.errorReason).toBe('locked lifecycle observation')
     expect(persistedOutbound(durable)).toEqual(confirmed)
     expect(outboundRecord(durable)).toEqual({ version: 1, revision: confirmed.revision })
-    expect((await coordinator.status(box.id, org)).application_state).toBe('confirmed')
+    expect((await readCloudStatus()).application_state).toBe('confirmed')
     expect(writes).toHaveLength(1)
   })
 
@@ -948,14 +1009,11 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
 
   it('preserves pending after coordinator loss, then fences a delayed old request', async () => {
     await store.locked(box.id, org, ({ write }) => write(reserved))
-    expect(await coordinator.status(box.id, org)).toMatchObject({
+    expect(await readCloudStatus()).toMatchObject({
       application_state: 'pending',
       pending_revision: candidate.revision,
     })
     expect(outboundRecord(await store.read(box.id, org))).toEqual(reserved)
-    await expect(
-      coordinator.replace(box.id, org, candidate.policy, (revision) => revision === 'initial'),
-    ).rejects.toThrow('unresolved')
     expect(writes).toHaveLength(0)
     await coordinator.replace(box.id, org, { mode: 'enabled', allow_net: ['example.com'] })
     const winner = structuredClone(live)
@@ -967,19 +1025,17 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(live).toEqual(winner)
   })
 
-  it('reconciles an ACK-before-persistence crash before evaluating a stale public precondition', async () => {
+  it('reconciles an ACK-before-persistence crash before dispatching a new replacement', async () => {
     await store.locked(box.id, org, ({ write }) => write(reserved))
     live = candidate
-    expect((await coordinator.status(box.id, org)).application_state).toBe('pending')
-    await expect(
-      coordinator.replace(box.id, org, { mode: 'enabled', allow_net: [] }, (revision) => revision === 'initial'),
-    ).rejects.toMatchObject({ status: 412 })
-    expect(persistedOutbound(await store.read(box.id, org))).toEqual(candidate)
+    expect((await readCloudStatus()).application_state).toBe('pending')
+    const result = await coordinator.replace(box.id, org, { mode: 'enabled', allow_net: [] })
+    expect(writes).toEqual([{ expected: `"${candidate.revision}"`, candidate: persistedOutbound(result) }])
+    expect(persistedOutbound(await store.read(box.id, org))).toEqual(live)
     expect(outboundRecord(await store.read(box.id, org)).pending).toBeUndefined()
-    expect(writes).toHaveLength(0)
   })
 
-  it('keeps status readable while a writer owns the row and refuses the later stale writer', async () => {
+  it('keeps status readable while a writer owns the row and applies the next write against the commit', async () => {
     let release: () => void
     let entered: () => void
     const blocked = new Promise<void>((resolve) => {
@@ -992,16 +1048,14 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       entered()
       await blocked
     }
-    const first = coordinator.replace(box.id, org, candidate.policy, (revision) => revision === 'initial')
+    const first = coordinator.replace(box.id, org, candidate.policy)
     await dispatched
-    const second = coordinator
-      .replace(box.id, org, { mode: 'enabled', allow_net: ['example.com'] }, (revision) => revision === 'initial')
-      .then(
-        () => ({ status: 200 }),
-        (error) => ({ status: error.status }),
-      )
+    const second = coordinator.replace(box.id, org, { mode: 'enabled', allow_net: ['example.com'] }).then(
+      () => ({ status: 200 }),
+      (error) => ({ status: error.status }),
+    )
     try {
-      expect((await coordinator.status(box.id, org)).application_state).toBe('pending')
+      expect((await readCloudStatus()).application_state).toBe('pending')
       const deadline = Date.now() + 2000
       let waiting = false
       while (Date.now() < deadline) {
@@ -1019,9 +1073,11 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     } finally {
       release()
     }
-    await first
-    expect(await second).toEqual({ status: 412 })
-    expect(writes).toHaveLength(1)
+    const committedFirst = persistedOutbound(await first)
+    expect(await second).toEqual({ status: 200 })
+    expect(writes).toHaveLength(2)
+    expect(writes[1]).toEqual({ expected: `"${committedFirst.revision}"`, candidate: live })
+    expect(persistedOutbound(await store.read(box.id, org))).toEqual(live)
   })
 
   it('confirms a lost HTTP acknowledgement only through completed Runtime readback', async () => {
@@ -1030,7 +1086,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(writes).toHaveLength(1)
     expect(persistedOutbound(result)).toEqual(live)
     expect(outboundRecord(await store.read(box.id, org)).pending).toBeUndefined()
-    expect((await coordinator.status(box.id, org)).application_state).toBe('confirmed')
+    expect((await readCloudStatus()).application_state).toBe('confirmed')
   })
 
   it.each(['pending', 'uncertain'] as const)(
@@ -1043,13 +1099,13 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       const durable = await store.read(box.id, org)
       expect(persistedOutbound(durable).revision).toBe('initial')
       expect(outboundRecord(durable).pending?.candidate).toEqual(live)
-      expect((await coordinator.status(box.id, org)).application_state).toBe('pending')
+      expect((await readCloudStatus()).application_state).toBe('pending')
       runtimePhase = 'confirmed'
-      await expect(
-        coordinator.replace(box.id, org, candidate.policy, (revision) => revision === 'initial'),
-      ).rejects.toMatchObject({ status: 412 })
+      const installed = live
+      await coordinator.replace(box.id, org, candidate.policy)
       expect(persistedOutbound(await store.read(box.id, org))).toEqual(live)
-      expect(writes).toHaveLength(1)
+      expect(writes).toHaveLength(2)
+      expect(writes[1]).toEqual({ expected: `"${installed.revision}"`, candidate: live })
     },
   )
 
@@ -1062,7 +1118,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(writes).toHaveLength(1)
     expect(persistedOutbound(durable)).toEqual(live)
     expect(outboundRecord(durable).pending?.candidate).toEqual(writes[0].candidate)
-    expect((await coordinator.status(box.id, org)).application_state).toBe('pending')
+    expect((await readCloudStatus()).application_state).toBe('pending')
   })
 
   async function refuseDisabledPublication(operation: () => Promise<void>): Promise<void> {
@@ -1104,7 +1160,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
     expect(restored.candidate.revision).not.toBe(applied.candidate.revision)
     expect(restored.candidate.policy).toEqual({ mode: 'enabled', allow_net: [] })
     expect(persistedOutbound(await store.read(box.id, org))).toEqual(restored.candidate)
-    expect((await coordinator.status(box.id, org)).application_state).toBe('confirmed')
+    expect((await readCloudStatus()).application_state).toBe('confirmed')
   })
 
   it('retains the fresh restoration intent when its HTTP application fails', async () => {
@@ -1124,7 +1180,7 @@ describeIfDatabase('durable outbound policy store (real PostgreSQL)', () => {
       runnerId,
     })
     expect(writes[1].candidate.revision).not.toBe(live.revision)
-    expect((await coordinator.status(box.id, org)).application_state).toBe('pending')
+    expect((await readCloudStatus()).application_state).toBe('pending')
   })
 
   it('cannot compensate a newer owner after the failed transaction releases its lock', async () => {

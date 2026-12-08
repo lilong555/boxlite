@@ -19,6 +19,11 @@ export type CompleteOutboundSnapshot = {
   admission: 'legacy' | 'extended_ipv4'
   policy: OutboundPolicy & { deny_net: string[] }
 }
+
+export function completeLegacySnapshot(snapshot: OutboundSnapshot): CompleteOutboundSnapshot {
+  return { revision: snapshot.revision, admission: 'legacy', policy: { ...snapshot.policy, deny_net: [] } }
+}
+
 export type PreparedOutboundCreate = { snapshot: CompleteOutboundSnapshot; deny_present: boolean }
 
 export type HostedOutboundAttempt = {

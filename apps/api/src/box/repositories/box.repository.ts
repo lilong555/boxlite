@@ -47,16 +47,11 @@ import {
   runnerOutboundEndpoint,
   sameCompleteOutboundSnapshot,
 } from '../runner-adapter/outbound-control'
-import {
-  completeCloudStatus,
-  OutboundPolicyCoordinator,
-  OutboundPrecondition,
-} from '../services/outbound-policy.coordinator'
+import { cloudOutboundStatus, OutboundPolicyCoordinator } from '../services/outbound-policy.coordinator'
 import {
   completeOutboundRecord,
   OutboundPolicyStore,
-  persistedCompleteOutbound,
-  persistedOutbound,
+  persistedCloudOutbound,
   verifiedCompleteRunner,
 } from '../stores/outbound-policy.store'
 import { BOX_WARM_POOL_UNASSIGNED_ORGANIZATION } from '../constants/box.constants'
@@ -140,11 +135,7 @@ export class BoxRepository extends BaseRepository<Box> {
   }
 
   async readOutbound(id: string, organizationId: string) {
-    return persistedOutbound(await new OutboundPolicyStore(this.dataSource).read(id, organizationId))
-  }
-
-  async readCompleteOutbound(id: string, organizationId: string) {
-    return persistedCompleteOutbound(await new OutboundPolicyStore(this.dataSource).read(id, organizationId))
+    return persistedCloudOutbound(await new OutboundPolicyStore(this.dataSource).read(id, organizationId))
   }
 
   async readNetworkProjections(ids: string[], organizationId: string): Promise<BoxNetworkProjection[]> {
@@ -165,12 +156,8 @@ export class BoxRepository extends BaseRepository<Box> {
     }
   }
 
-  async completeOutboundStatus(
-    id: string,
-    organizationId: string,
-    observe: (box: Box) => Promise<CompleteOutboundStatus>,
-  ) {
-    return completeCloudStatus(new OutboundPolicyStore(this.dataSource), id, organizationId, observe)
+  async outboundStatus(id: string, organizationId: string, observe: (box: Box) => Promise<CompleteOutboundStatus>) {
+    return cloudOutboundStatus(new OutboundPolicyStore(this.dataSource), id, organizationId, observe)
   }
 
   completeOutboundCoordinator() {
@@ -325,23 +312,17 @@ export class BoxRepository extends BaseRepository<Box> {
     return true
   }
 
-  async outboundStatus(id: string, organizationId: string, control: (box: Box) => Promise<OutboundControl>) {
-    return new OutboundPolicyCoordinator(new OutboundPolicyStore(this.dataSource), control).status(id, organizationId)
-  }
-
   /** Reserve durable intent before applying through the revision-required Runner channel. */
   async replaceOutbound(
     id: string,
     organizationId: string,
     policy: OutboundPolicy,
     control: (box: Box) => Promise<OutboundControl>,
-    matches?: OutboundPrecondition,
   ): Promise<Box> {
     const updated = await new OutboundPolicyCoordinator(new OutboundPolicyStore(this.dataSource), control).replace(
       id,
       organizationId,
       policy,
-      matches,
     )
     this.invalidateLookupCacheOnUpdate(updated, updated)
     return updated

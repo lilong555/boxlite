@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, HttpException } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { Box } from '../entities/box.entity'
 import { OutboundPending } from '../entities/outbound-control-record'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -16,35 +17,35 @@ import {
   validOutboundSnapshot,
 } from '../runner-adapter/outbound-control'
 import {
+  CloudOutboundSnapshot,
   LockedOutboundBox,
   OutboundCommitUnknown,
   OutboundPolicyStore,
   outboundRecord,
   pendingCompleteOutboundRevision,
-  persistedCompleteOutbound,
+  persistedCloudOutbound,
   persistedOutbound,
 } from '../stores/outbound-policy.store'
 
 type Attempt = { pending: OutboundPending; previous: OutboundSnapshot; confirmed: boolean }
-type Reservation = { attempt: Attempt } | { completed: Box } | { preconditionFailed: true }
-export type OutboundPrecondition = (revision: string) => boolean
+type Reservation = { attempt: Attempt } | { completed: Box }
 
-type CompleteCloudStatus = Omit<CompleteOutboundStatus, 'persisted' | 'observation_error'> & {
-  persisted: CompleteOutboundSnapshot | null
+type CloudOutboundStatus = Omit<CompleteOutboundStatus, 'persisted' | 'observation_error'> & {
+  persisted: CloudOutboundSnapshot | null
   runtime_persisted: CompleteOutboundSnapshot | null
 }
 
-export async function completeCloudStatus(
+export async function cloudOutboundStatus(
   store: OutboundPolicyStore,
   id: string,
   organizationId: string,
   observe: (box: Box) => Promise<CompleteOutboundStatus>,
-): Promise<CompleteCloudStatus> {
+): Promise<CloudOutboundStatus> {
   const before = await store.read(id, organizationId)
   const pendingBefore = pendingCompleteOutboundRevision(before)
   if (pendingBefore) {
     return {
-      persisted: persistedCompleteOutbound(before),
+      persisted: persistedCloudOutbound(before),
       runtime_persisted: null,
       observed: null,
       application_state: 'pending',
@@ -61,14 +62,17 @@ export async function completeCloudStatus(
 
   // Recheck the owner and intent after the bounded Runner call.
   const current = await store.read(id, organizationId)
-  const persisted = persistedCompleteOutbound(current)
+  const persisted = persistedCloudOutbound(current)
   const pendingRevision = pendingCompleteOutboundRevision(current)
-  const prior = persistedCompleteOutbound(before)
+  const prior = persistedCloudOutbound(before)
   if (
     pendingRevision ||
     current.runnerId !== before.runnerId ||
+    current.completeOutboundGeneration !== before.completeOutboundGeneration ||
+    !isDeepStrictEqual(current.completeOutboundControl?.finalization, before.completeOutboundControl?.finalization) ||
     !persisted ||
     !prior ||
+    persisted.policy_type !== prior.policy_type ||
     !sameCompleteOutboundSnapshot(persisted, prior)
   ) {
     runtime = undefined
@@ -81,13 +85,17 @@ export async function completeCloudStatus(
     runtime.observation_error === undefined &&
     sameCompleteOutboundSnapshot(persisted, runtime.persisted) &&
     sameCompleteOutboundSnapshot(persisted, runtime.observed.snapshot)
-  const pending = pendingRevision ?? runtime?.pending_revision
+  const runtimePending =
+    persisted &&
+    runtime &&
+    sameCompleteOutboundSnapshot(persisted, runtime.persisted) &&
+    (runtime.application_state === 'pending' || runtime.pending_revision !== undefined)
+  const pending = pendingRevision ?? (runtimePending ? runtime?.pending_revision : undefined)
   return {
     persisted,
     runtime_persisted: runtime?.persisted ?? null,
     observed: runtime?.observed ?? null,
-    application_state:
-      pending || runtime?.application_state === 'pending' ? 'pending' : confirmed ? 'confirmed' : 'uncertain',
+    application_state: pending || runtimePending ? 'pending' : confirmed ? 'confirmed' : 'uncertain',
     ...(pending ? { pending_revision: pending } : {}),
   }
 }
@@ -128,39 +136,7 @@ export class OutboundPolicyCoordinator {
     private readonly control: (box: Box) => Promise<OutboundControl>,
   ) {}
 
-  async status(
-    id: string,
-    organizationId: string,
-  ): Promise<OutboundStatus & { runtime_persisted: OutboundSnapshot; capabilities: string[] }> {
-    const box = await this.store.read(id, organizationId)
-    const persisted = persistedOutbound(box)
-    const runtime = await (await this.control(box)).status()
-    const pending = outboundRecord(box).pending
-    const confirmed = !pending && completed(runtime, persisted)
-    return {
-      persisted,
-      runtime_persisted: runtime.persisted,
-      observed: runtime.observed,
-      application_state: confirmed
-        ? 'confirmed'
-        : pending || runtime.application_state === 'pending'
-          ? 'pending'
-          : 'uncertain',
-      ...(pending
-        ? { pending_revision: pending.candidate.revision }
-        : runtime.pending_revision
-          ? { pending_revision: runtime.pending_revision }
-          : {}),
-      capabilities: ['revision-v1'],
-    }
-  }
-
-  async replace(
-    id: string,
-    organizationId: string,
-    policy: OutboundPolicy,
-    matches?: OutboundPrecondition,
-  ): Promise<Box> {
+  async replace(id: string, organizationId: string, policy: OutboundPolicy): Promise<Box> {
     const candidate: OutboundSnapshot = { revision: randomUUID(), policy: structuredClone(policy) }
     if (!validOutboundSnapshot(candidate)) throw new BadRequestException('Invalid outbound policy')
     const reservation = await this.reserve(id, organizationId, async (locked) => {
@@ -177,18 +153,16 @@ export class OutboundPolicyCoordinator {
           previous = pending.candidate
           expected = previous.revision
         } else {
-          if (matches || !runtime.observed)
+          if (!runtime.observed)
             throw new ConflictException('Outbound application is unresolved; retry a complete update')
           // The next CAS fences a delayed request; observing its old expected revision alone never clears pending.
           expected = runtime.observed.revision
         }
       }
-      if (matches && !matches(previous.revision)) return { preconditionFailed: true }
       const next: OutboundPending = { expected, candidate, runnerId: locked.box.runnerId }
       await locked.write({ version: 1, revision: previous.revision, pending: next })
       return { attempt: { pending: next, previous, confirmed: false } }
     })
-    if ('preconditionFailed' in reservation) throw new HttpException('Outbound precondition failed', 412)
     if ('completed' in reservation) return reservation.completed
     const attempt = reservation.attempt
     try {

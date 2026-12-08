@@ -11,7 +11,7 @@ import { Reflector } from '@nestjs/core'
 import { ConfigService } from '@nestjs/config'
 import { TypedConfigService } from '../config/typed-config.service'
 import { Test } from '@nestjs/testing'
-import { HttpException, ValidationPipe, type INestApplication } from '@nestjs/common'
+import { ValidationPipe, type INestApplication } from '@nestjs/common'
 import type { AddressInfo } from 'net'
 import { CombinedAuthGuard } from '../auth/combined-auth.guard'
 import { AuthenticatedRateLimitGuard } from '../common/guards/authenticated-rate-limit.guard'
@@ -59,7 +59,12 @@ describe('BoxLite REST routing', () => {
         outboundControl: { version: 1, revision: 'rev-b' },
       }),
     )
-    getOutboundNetwork = jest.fn().mockResolvedValue({ revision: 'rev-a', policy: { mode: 'enabled', allow_net: [] } })
+    getOutboundNetwork = jest.fn().mockResolvedValue({
+      policy_type: 'legacy',
+      revision: 'rev-a',
+      admission: 'legacy',
+      policy: { mode: 'enabled', allow_net: [], deny_net: [] },
+    })
     getOutboundStatus = jest.fn().mockResolvedValue({ application_state: 'pending', pending_revision: 'rev-b' })
     await startApp(
       // The module's order, with the proxy controller's catch-all routes
@@ -254,12 +259,7 @@ describe('BoxLite REST routing', () => {
       const response = await put(path, { mode: 'enabled' })
       expect(response.status).toBe(200)
       expect(await response.json()).toEqual({ mode: 'enabled', allow_net: [] })
-      expect(setOutboundNetwork).toHaveBeenLastCalledWith(
-        'box-1',
-        { mode: 'enabled', allow_net: [] },
-        'org-123',
-        undefined,
-      )
+      expect(setOutboundNetwork).toHaveBeenLastCalledWith('box-1', { mode: 'enabled', allow_net: [] }, 'org-123')
     }
   })
 
@@ -275,50 +275,24 @@ describe('BoxLite REST routing', () => {
     for (const prefix of ['/api/v1', '/api/v1/default']) {
       const response = await get(`${prefix}/boxes/box-1/network/outbound`)
       expect(response.status).toBe(200)
-      expect(response.headers.get('etag')).toBe('"rev-a"')
-      expect(await response.json()).toEqual({ mode: 'enabled', allow_net: [] })
+      expect(response.headers.get('cache-control')).toBe('private, no-store')
+      expect(await response.json()).toEqual({
+        policy_type: 'legacy',
+        revision: 'rev-a',
+        admission: 'legacy',
+        policy: { mode: 'enabled', allow_net: [], deny_net: [] },
+      })
       const status = await get(`${prefix}/boxes/box-1/network/outbound/status`)
       expect(status.status).toBe(200)
+      expect(status.headers.get('cache-control')).toBe('private, no-store')
       expect(await status.json()).toEqual({ application_state: 'pending', pending_revision: 'rev-b' })
+      expect((await get(`${prefix}/boxes/box-1/network/outbound/complete`)).status).toBe(404)
+      expect((await get(`${prefix}/boxes/box-1/network/outbound/complete/status`)).status).toBe(404)
+      expect((await put(`${prefix}/boxes/box-1/network/outbound/complete`, { mode: 'enabled' })).status).toBe(404)
     }
     expect(getOutboundNetwork).toHaveBeenLastCalledWith('box-1', 'org-123')
     expect(getOutboundStatus).toHaveBeenLastCalledWith('box-1', 'org-123')
     expect(setOutboundNetwork).not.toHaveBeenCalled()
-  })
-
-  it.each([
-    ['"rev-a"', true],
-    ['"other", "rev-a"', true],
-    ['*', true],
-    ['W/"rev-a"', false],
-    ['"rev-a", broken', 'invalid'],
-    ['"rev-a",', true],
-    ['', false],
-    [', ,', false],
-    ['"rev-a" trailing', 'invalid'],
-    ['*, "rev-a"', 'invalid'],
-    ['"unfinished', 'invalid'],
-    ['"bad tag"', 'invalid'],
-    ['W/"other", "rev-a"', true],
-    ['"other"', false],
-  ])('evaluates complete If-Match %s at the service boundary', async (header, match) => {
-    await startRoutingTestApp()
-    setOutboundNetwork.mockImplementation(async (_id, policy, _org, matches) => {
-      if (!matches('rev-a')) throw new HttpException('Precondition failed', 412)
-      return {
-        outboundEnabled: true,
-        outboundAllowNet: policy.allow_net,
-        outboundControl: { version: 1, revision: 'rev-b' },
-      }
-    })
-    const response = await put(
-      '/api/v1/boxes/box-1/network/outbound',
-      { mode: 'enabled' },
-      { 'If-Match': header as string },
-    )
-    expect(response.status).toBe(match === 'invalid' ? 400 : match ? 200 : 412)
-    if (match === 'invalid') expect(setOutboundNetwork).not.toHaveBeenCalled()
-    if (match === true) expect(response.headers.get('etag')).toBe('"rev-b"')
   })
 
   it('rejects a public caller trying to choose an internal candidate', async () => {
@@ -341,6 +315,10 @@ describe('BoxLite REST routing', () => {
       body: { mode: 'enabled', allow_net: ['a.com'], extra: 'x' },
     } as never)
     expect(recorded).toEqual({ mode: 'enabled', allow_net: ['a.com'] })
+    const versioned = audit.requestMetadata?.body?.({
+      body: { policy_version: 2, mode: 'enabled', allow_net: ['a.com'], deny_net: ['b.com'] },
+    } as never)
+    expect(versioned).toBeUndefined()
   })
 
   it.each([

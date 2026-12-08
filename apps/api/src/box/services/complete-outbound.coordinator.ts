@@ -1,5 +1,6 @@
-import { BadRequestException, ConflictException, HttpException, ServiceUnavailableException } from '@nestjs/common'
+import { BadRequestException, ConflictException, ServiceUnavailableException } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
+import { noEffect } from '../../common/replay-no-effect'
 import { Box } from '../entities/box.entity'
 import { CompleteReplaceIntent, replaceAttempt } from '../entities/outbound-control-record'
 import { BoxDesiredState } from '../enums/box-desired-state.enum'
@@ -19,16 +20,17 @@ import {
   outboundRecord,
   persistedCompleteOutbound,
 } from '../stores/outbound-policy.store'
-import type { OutboundPrecondition } from './outbound-policy.coordinator'
 
 type Replacement = { owner: CompleteReplaceIntent; previous: CompleteOutboundSnapshot }
 
 export class CompleteOutboundCoordinator {
   constructor(private readonly store: OutboundPolicyStore) {}
 
-  async replace(id: string, organizationId: string, policy: CompleteOutboundPolicy, matches?: OutboundPrecondition) {
+  async replace(id: string, organizationId: string, policy: CompleteOutboundPolicy) {
     if (!validCompleteOutboundPolicy(policy)) throw new BadRequestException('Invalid complete outbound policy')
-    const { owner, previous } = await this.reserve(id, organizationId, policy, matches)
+    // A Runner call can hold the row lock while an already committed intent owns the Box.
+    this.requireReplaceAvailable(await this.store.read(id, organizationId))
+    const { owner, previous } = await this.reserve(id, organizationId, policy)
     const candidate = owner.candidate.snapshot
     try {
       await this.store.lockedComplete(id, organizationId, false, async (locked) => {
@@ -112,19 +114,11 @@ export class CompleteOutboundCoordinator {
     await this.finalize(id, organizationId, onlyAttempt)
   }
 
-  private async reserve(
-    id: string,
-    organizationId: string,
-    policy: CompleteOutboundPolicy,
-    matches?: OutboundPrecondition,
-  ): Promise<Replacement> {
+  private async reserve(id: string, organizationId: string, policy: CompleteOutboundPolicy): Promise<Replacement> {
     let reserved: Replacement | undefined
     try {
       return await this.store.lockedComplete(id, organizationId, true, async ({ box, write, runner: verify }) => {
-        const current = completeOutboundRecord(box)
-        if (current?.pending || current?.finalization || (!current && outboundRecord(box).pending)) {
-          throw new ConflictException('An outbound operation is still pending')
-        }
+        const current = this.requireReplaceAvailable(box)
         if (
           box.state !== BoxState.STARTED ||
           box.desiredState !== BoxDesiredState.STARTED ||
@@ -135,7 +129,6 @@ export class CompleteOutboundCoordinator {
         }
         const previous = persistedCompleteOutbound(box)
         if (!previous) throw unresolved()
-        if (matches && !matches(previous.revision)) throw new HttpException('Outbound revision does not match', 412)
 
         const { runner, leaseId } = await verify()
         const receipt = await new RunnerOutboundControl(runner, box.id).hostedOutbound({
@@ -165,6 +158,16 @@ export class CompleteOutboundCoordinator {
       if (current?.owner.attemptId !== reserved.owner.attemptId) throw unresolved()
       return current
     }
+  }
+
+  private requireReplaceAvailable(box: Box) {
+    const current = completeOutboundRecord(box)
+    if (current?.pending || current?.finalization || (!current && outboundRecord(box).pending)) {
+      throw noEffect(
+        new ConflictException({ code: 'outbound_replace_busy', message: 'An outbound operation is still pending' }),
+      )
+    }
+    return current
   }
 
   private pending(box: Box): Replacement | null {
