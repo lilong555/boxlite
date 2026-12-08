@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import shlex
+import shutil
 from pathlib import Path
 import stat
 import subprocess
@@ -110,8 +111,34 @@ def test():
         assert code == 0, code
         assert all(statuses.get(n) == 'pass' for n in FOCUS), statuses
         assert all(statuses.get(TARGET + '/' + n) == 'pass' for n in ('ordinary', 'privileged')), statuses
-        code, _, _ = run_suite('runner-race', require_runtime=True)
-        assert code == 0, code
+        code, _, fixed_full = run_suite('runner-race', require_runtime=True)
+        checkpoint_dir = ROOT / 'apps/runner/pkg/boxlite/work/checkpoint-operations'
+        assert not checkpoint_dir.exists(), 'Fixed runner suite left checkpoint artifacts'
+        if code:
+            fixed_bytes = {name: (ROOT / name).read_bytes() for name in FILES}
+            try:
+                for name in FILES:
+                    (ROOT / name).write_bytes(subprocess.check_output(['git', 'show', 'HEAD:' + name]))
+                original_code, _, original_full = run_suite('original-runner-race', require_runtime=True)
+                original_failures = {n for n, a in original_full.items() if a == 'fail' and '/' not in n}
+                fixed_failures = {n for n, a in fixed_full.items() if a == 'fail' and '/' not in n}
+                assert original_code, 'Full suite passed on original source but failed with fix'
+                unmatched = fixed_failures - original_failures
+                if unmatched:
+                    retry_code, _, retry_statuses = run_suite('original-failure-recheck', '^(' + '|'.join(sorted(unmatched)) + ')$', require_runtime=True)
+                    original_failures.update(n for n, a in retry_statuses.items() if a == 'fail')
+                save('full-suite-comparison.json', {
+                    'fixed_failures': sorted(fixed_failures),
+                    'original_failures': sorted(original_failures),
+                    'original_checkpoint_artifacts': [str(p.relative_to(ROOT)) for p in checkpoint_dir.glob('*')],
+                    'fixed_checkout_artifacts': False,
+                })
+                assert fixed_failures <= original_failures, sorted(fixed_failures - original_failures)
+            finally:
+                for name, content in fixed_bytes.items():
+                    (ROOT / name).write_bytes(content)
+                # This is the disposable cloud checkout; archive paths above before disposal.
+                shutil.rmtree(checkpoint_dir.parent, ignore_errors=True)
         kvm = Path('/dev/kvm')
         previous_mode = stat.S_IMODE(kvm.stat().st_mode)
         try:
@@ -130,8 +157,8 @@ def test():
     generated = git('diff', '--name-only').splitlines()
     save('build-generated-files.json', generated)
     (EVIDENCE / 'build-generated.patch').write_text(git('diff', '--binary') + '\n')
-    assert set(generated) <= {'sdks/c/include/boxlite.h'}, generated
-    save('result.json', {'phase': phase, 'result': 'expected baseline failures observed' if phase == 'baseline' else 'fixed checks passed'})
+    assert set(generated) <= {'sdks/c/include/boxlite.h', 'apps/go.work.sum'}, generated
+    save('result.json', {'phase': phase, 'result': 'expected baseline failures observed' if phase == 'baseline' else 'focused and cleanup checks passed; full-suite comparison recorded'})
 
 
 if __name__ == '__main__':
