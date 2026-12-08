@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 from pathlib import Path
 import stat
 import subprocess
@@ -66,7 +67,7 @@ def run_suite(name, expression=None, require_runtime=False):
         env.pop('BOXLITE_REQUIRE_NESTED_RUNTIME_TESTS', None)
     flags = '-json -count=1'
     if expression:
-        flags += ' -run ' + expression
+        flags += ' -run ' + shlex.quote(expression).replace('$', '$$')
     cmd = [
         'make', 'test:apps:runner', 'GO_CARGO_FEATURES=--features test-support',
         'GOTEST_RACE=-race -timeout 20m', 'GOTEST_FILTER=' + flags,
