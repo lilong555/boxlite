@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 
 use crate::db::{Database, db_err};
 
+pub(crate) mod cold;
+
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +23,12 @@ mod tests;
 pub(crate) struct BoundImageConfig {
     pub config: crate::images::ContainerImageConfig,
     pub resolved: Option<crate::images::ResolvedImage>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BoxParent {
+    pub version: ArtifactVersion,
+    pub image: Option<BoundImageConfig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +89,7 @@ pub(crate) struct ImmutableCache {
     root: PathBuf,
     db: Database,
     verified: Arc<Mutex<HashMap<PathBuf, FileStamp>>>,
+    cold: Arc<cold::ColdState>,
 }
 
 impl ImmutableCache {
@@ -89,6 +98,7 @@ impl ImmutableCache {
             root,
             db,
             verified: Default::default(),
+            cold: Default::default(),
         }
     }
 
@@ -132,9 +142,16 @@ impl ImmutableCache {
                 ));
             }
             let path = directory.join(&member.content.0);
+            let gate = self.content_lock(&path);
+            let _guard = gate.lock();
             let file = match open_regular(&path) {
                 Ok(file) => file,
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    if !self.restore_member(key, &member, &path)? {
+                        return Ok(None);
+                    }
+                    open_regular(&path)?
+                }
                 Err(e) => return Err(e.into()),
             };
             lock_file(&file, libc::LOCK_SH)?;
@@ -156,7 +173,7 @@ impl ImmutableCache {
             files.insert(role, (path, file));
         }
         db_err!(self.db.conn().execute(
-            "UPDATE immutable_artifact SET last_used=unixepoch() WHERE scope=?1 AND version=?2",
+            "UPDATE immutable_artifact SET last_used=(SELECT COALESCE(MAX(last_used),0)+1 FROM immutable_artifact) WHERE scope=?1 AND version=?2",
             params![key.scope, key.version]
         ))?;
         Ok(Some(ReadLease {
@@ -239,9 +256,7 @@ impl ImmutableCache {
         key: &ArtifactVersion,
         image: &BoundImageConfig,
     ) -> BoxliteResult<()> {
-        let json =
-            serde_json::to_string(image).map_err(|e| BoxliteError::Database(e.to_string()))?;
-        Self::record_binding(&self.db.conn(), box_id, key, Some(&json))
+        Self::record_binding(&self.db.conn(), box_id, key, Some(image))
     }
 
     pub fn bound_image(&self, box_id: &str) -> BoxliteResult<Option<BoundImageConfig>> {
@@ -261,18 +276,26 @@ impl ImmutableCache {
             .transpose()
     }
 
-    pub fn bind_on(conn: &Connection, box_id: &str, key: &ArtifactVersion) -> BoxliteResult<()> {
-        Self::record_binding(conn, box_id, key, None)
+    pub fn bind_on(conn: &Connection, box_id: &str, parent: &BoxParent) -> BoxliteResult<()> {
+        Self::record_binding(conn, box_id, &parent.version, parent.image.as_ref())
     }
 
     fn record_binding(
         conn: &Connection,
         box_id: &str,
         key: &ArtifactVersion,
-        image: Option<&str>,
+        image: Option<&BoundImageConfig>,
     ) -> BoxliteResult<()> {
-        let count=db_err!(conn.execute("INSERT INTO immutable_box_parent(box_id,scope,version,image_config) VALUES (?1,?2,?3,?4)
-        ON CONFLICT(box_id) DO UPDATE SET version=excluded.version WHERE scope=excluded.scope AND version=excluded.version AND image_config IS excluded.image_config",params![box_id,key.scope,key.version,image]))?;
+        let image = image
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| BoxliteError::Database(e.to_string()))?;
+        let count = db_err!(conn.execute(
+            "INSERT INTO immutable_box_parent(box_id, scope, version, image_config) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(box_id) DO UPDATE SET version = excluded.version
+             WHERE scope = excluded.scope AND version = excluded.version AND image_config IS excluded.image_config",
+            params![box_id, key.scope, key.version, image],
+        ))?;
         if count != 1 {
             return Err(version_conflict());
         }

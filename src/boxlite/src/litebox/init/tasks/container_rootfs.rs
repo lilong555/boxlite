@@ -768,9 +768,11 @@ mod tests {
             4096,
         )
         .unwrap();
-        let mut image_config = ContainerImageConfig::default();
-        image_config.entrypoint = vec!["/bin/app-b".into()];
-        image_config.cmd = vec!["second-build".into()];
+        let image_config = ContainerImageConfig {
+            entrypoint: vec!["/bin/app-b".into()],
+            cmd: vec!["second-build".into()],
+            ..Default::default()
+        };
         runtime
             .immutable_cache
             .bind_image(

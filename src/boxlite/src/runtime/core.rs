@@ -62,6 +62,7 @@ extern "C" fn shutdown_on_exit() {
 #[derive(Clone)]
 pub struct BoxliteRuntime {
     backend: Arc<dyn RuntimeBackend>,
+    local_cache: Option<crate::immutable_cache::ImmutableCache>,
     checkpoint_backend: Option<Arc<dyn CheckpointBackend>>,
     /// Image capability — an `Arc` view of the same backend, local or REST.
     image_backend: Arc<dyn ImageBackend>,
@@ -87,6 +88,26 @@ pub struct BoxliteRuntime {
 // ============================================================================
 
 impl BoxliteRuntime {
+    #[doc(hidden)]
+    pub fn set_runner_cache_tier(
+        &self,
+        prefix: String,
+        transfer: Arc<crate::RunnerCacheTransfer>,
+    ) -> BoxliteResult<()> {
+        self.local_cache
+            .as_ref()
+            .ok_or_else(|| BoxliteError::Unsupported("Cold cache requires a local runtime".into()))?
+            .set_cache_tier(prefix, transfer)
+    }
+
+    #[doc(hidden)]
+    pub fn trim_runner_cache(&self, high: u8, low: u8) -> BoxliteResult<u64> {
+        self.local_cache
+            .as_ref()
+            .ok_or_else(|| BoxliteError::Unsupported("Cold cache requires a local runtime".into()))?
+            .trim_cache(high, low)
+    }
+
     /// Create a new BoxliteRuntime with the provided options (local backend).
     ///
     /// **Prepare Before Execute**: All setup (filesystem, locks, managers) completes
@@ -133,11 +154,13 @@ impl BoxliteRuntime {
     }
 
     pub(super) fn from_local(local: LocalRuntime) -> Self {
+        let local_cache = Some(local.0.immutable_cache.clone());
         let backend_arc = Arc::new(local);
         let image_backend = Arc::clone(&backend_arc) as Arc<dyn ImageBackend>;
         let volume_backend = Arc::clone(&backend_arc) as Arc<dyn VolumeBackend>;
         Self {
             backend: backend_arc,
+            local_cache,
             checkpoint_backend: None,
             image_backend,
             volume_backend: Some(volume_backend),
@@ -176,6 +199,7 @@ impl BoxliteRuntime {
         let checkpoint_backend = Arc::clone(&rest_runtime) as Arc<dyn CheckpointBackend>;
         Ok(Self {
             backend: rest_runtime,
+            local_cache: None,
             checkpoint_backend: Some(checkpoint_backend),
             image_backend,
             volume_backend: Some(volume_backend),

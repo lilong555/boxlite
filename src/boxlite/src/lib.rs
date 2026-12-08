@@ -29,6 +29,10 @@ mod disk;
 mod fs;
 mod images;
 mod immutable_cache;
+#[doc(hidden)]
+pub use immutable_cache::cold::{
+    CacheTransfer as RunnerCacheTransfer, TransferOperation as RunnerCacheOperation,
+};
 mod portal;
 #[cfg(feature = "rest")]
 mod rest;

@@ -7,7 +7,7 @@
 //! Each table has queryable columns for efficient filtering + JSON blob for full data.
 
 /// Current schema version.
-pub const SCHEMA_VERSION: i32 = 11;
+pub const SCHEMA_VERSION: i32 = 12;
 
 /// Schema version tracking table.
 pub const SCHEMA_VERSION_TABLE: &str = r#"
@@ -163,6 +163,18 @@ CREATE TABLE IF NOT EXISTS immutable_box_parent (
 );
 "#;
 
+pub(crate) const IMMUTABLE_COLD_MEMBERS: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_immutable_last_used ON immutable_artifact(last_used);
+CREATE TABLE IF NOT EXISTS immutable_checkpoint_source (
+    scope TEXT NOT NULL, version TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>0), archive_sha TEXT NOT NULL,
+    PRIMARY KEY(scope,version), FOREIGN KEY(scope,version) REFERENCES immutable_artifact(scope,version)
+);
+CREATE TABLE IF NOT EXISTS immutable_cold_member (
+    scope TEXT NOT NULL, content TEXT NOT NULL, uri TEXT NOT NULL, generation INTEGER NOT NULL CHECK(generation>0), archive_sha TEXT,
+    PRIMARY KEY(scope,content)
+);
+"#;
+
 /// Get all schema creation statements.
 pub fn all_schemas() -> Vec<&'static str> {
     vec![
@@ -175,5 +187,6 @@ pub fn all_schemas() -> Vec<&'static str> {
         BASE_DISK_REF_TABLE,
         SNAPSHOT_TABLE,
         IMMUTABLE_CACHE,
+        IMMUTABLE_COLD_MEMBERS,
     ]
 }

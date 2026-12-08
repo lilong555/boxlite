@@ -37,6 +37,35 @@ The runtime publishes the resulting read-only ext4 file into the same local immu
 
 A Box records its parent version and OCI launch configuration together and writes to its own qcow2 child. Restart verifies the cached parent and reuses the recorded configuration even if the image tag moved after a failed boot. The runtime finishes installing a staged child after an interrupted commit before opening the disk.
 
+### Runner disk pressure and cold storage
+
+A configured Runner uses one LRU for published ext4 image disks and standalone checkpoint qcow2 parents. At the high watermark it considers the oldest eligible files first and checks filesystem usage after each candidate. It stops at the low watermark or reports insufficient reclaimable data.
+
+The Runner creates GCS image objects under the configured prefix by repository scope and SHA-256, with a temporary hold. Checkpoints use the generation observed by the original archive reader. Before reclaiming a checkpoint disk, the Runner checks the archive checksum and protects that generation with a conditional metadata update.
+
+The API records the generation selected for checkpoint deletion in PostgreSQL before touching GCS. A restarted delete uses that same generation.
+
+SQLite records the recoverable generation before the file is unlinked. Open leases, active or uncertain Boxes and additional hard links protect a file from eviction. A stopped Box reopens its original parent at the same path, including when an offline export needs it.
+
+On a cold miss, concurrent readers of the same scoped member share the fetch. The runtime verifies the restored member's length and SHA-256 before publishing it. The Box's writable child stays on its Runner.
+
+The order of eviction and reopening is:
+
+```text
+Runner sweep       Check leases and known backing chains
+       │
+       ├─▶ GCS     Protect the exact generation
+       ├─▶ SQLite  Record the protected generation
+       └─▶ Disk    Recheck readers and backing chains, then unlink if idle
+
+Box opens disk ──▶ Acquire parent lease
+                   ├─ Local hit  ─▶ Use verified parent
+                   └─ Cold miss ─▶ Fetch recorded generation from GCS
+                                   Verify length and SHA-256, publish, then open
+```
+
+A Box that opens the parent during upload keeps the file through its read lease. A checkpoint with another owner's temporary hold stays local. Under pressure the runtime records protected and released allocated bytes separately for image and checkpoint disks, counting an inode once per sweep.
+
 ## Volume management
 
 When neither volumes nor mount specs are configured, BoxLite skips volume resolution,

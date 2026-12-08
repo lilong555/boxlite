@@ -286,6 +286,11 @@ impl BoxImpl {
         let locker = self.disk_locker()?;
         let _lock = LockGuard::new_async(locker.as_ref()).await;
         self.ensure_box_exists()?;
+        let _parent = self
+            .runtime
+            .immutable_cache
+            .acquire_parent(self.id().as_str())
+            .await?;
         fut.await
     }
 

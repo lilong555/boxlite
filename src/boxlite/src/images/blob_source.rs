@@ -379,6 +379,7 @@ mod tests {
         use crate::images::{ImageDiskManager, ImageManager};
         use crate::immutable_cache::ImmutableCache;
         use std::os::unix::fs::{FileExt, MetadataExt};
+        use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().join("bundle");
@@ -441,6 +442,41 @@ mod tests {
             std::fs::metadata(a.path()).unwrap().ino(),
             std::fs::metadata(b.path()).unwrap().ino()
         );
+
+        drop(second);
+        drop(parent);
+        let cold = dir.path().join("generation-19.ext4");
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reads = received.clone();
+        reopened
+            .set_cache_tier(
+                "gs://test/cache".into(),
+                Arc::new(move |_, _, _, _, p, g| {
+                    if g == 0 {
+                        std::fs::copy(p, &cold)?;
+                        return Ok(19);
+                    }
+                    assert_eq!(g, 19);
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::fs::copy(&cold, p)?;
+                    Ok(g)
+                }),
+            )
+            .unwrap();
+        assert!(reopened.trim_with(90, 80, || Ok(98)).unwrap().released() > 0);
+        assert!(!path.exists());
+        let (one, two) = tokio::join!(
+            disks.acquire(&reopened, &image),
+            disks.acquire(&reopened, &image)
+        );
+        let one = one.unwrap();
+        let two = two.unwrap();
+        assert_eq!(one.path("disk").unwrap(), two.path("disk").unwrap());
+        assert_eq!(
+            crate::litebox::archive::sha256_file(one.path("disk").unwrap()).unwrap(),
+            checksum
+        );
+        assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// Helper to create a minimal OCI bundle for testing
