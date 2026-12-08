@@ -220,6 +220,7 @@ func run() int {
 	defer stopIntake()
 	pollerDone := make(chan struct{})
 	var executorService *executor.Executor
+	var pollerService *poller.Service
 
 	if cfg.ApiVersion == 2 {
 		healthcheckService, err := healthcheck.NewService(&healthcheck.HealthcheckServiceConfig{
@@ -260,7 +261,7 @@ func run() int {
 			return 2
 		}
 
-		pollerService, err := poller.NewService(&poller.PollerServiceConfig{
+		pollerService, err = poller.NewService(&poller.PollerServiceConfig{
 			PollTimeout:  cfg.PollTimeout,
 			PollLimit:    cfg.PollLimit,
 			Capabilities: rundto.CompiledCapabilities(),
@@ -271,12 +272,6 @@ func run() int {
 			logger.Error("Failed to create poller service", "error", err)
 			return 2
 		}
-
-		go func() {
-			defer close(pollerDone)
-			logger.Info("Starting poller service")
-			pollerService.Start(ctx, intake)
-		}()
 	} else {
 		close(pollerDone)
 	}
@@ -298,6 +293,25 @@ func run() int {
 		err := apiServer.Start(ctx)
 		apiServerErrChan <- err
 	}()
+
+	// The direct-create intake must be reachable before the startup IN_PROGRESS
+	// replay runs: a POST the intake accepts registers in the shared job dedupe
+	// cache, so the replay can never re-execute or mis-kill it. A bind failure
+	// stays fatal, as before.
+	select {
+	case <-apiServer.Ready():
+	case err := <-apiServerErrChan:
+		logger.Error("API server error", "error", err)
+		return 1
+	}
+
+	if cfg.ApiVersion == 2 {
+		go func() {
+			defer close(pollerDone)
+			logger.Info("Starting poller service")
+			pollerService.Start(ctx, intake)
+		}()
+	}
 
 	interruptChannel := make(chan os.Signal, 1)
 	signal.Notify(interruptChannel, os.Interrupt, syscall.SIGTERM)
