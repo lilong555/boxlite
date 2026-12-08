@@ -1,0 +1,94 @@
+name: Runner fixture evidence
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        type: choice
+        options: [baseline, fixed]
+        required: true
+      patch_b64:
+        type: string
+        required: true
+      patch_sha256:
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      BOXLITE_DEPS_STUB: '1'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      GOMAXPROCS: '4'
+      GOFLAGS: '-p=4'
+      GOMEMLIMIT: '2GiB'
+      SETUP_DONE: '1'
+      SOURCE_SHA: d23bf5cbaf7e0cc816a9cbbc0d4bed460a41ff8a
+      RUNTIME_RUN: '48048672102'
+      VALIDATION_PHASE: ${{ inputs.phase }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: automation
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: boxlite-ai/boxlite
+          ref: ${{ env.SOURCE_SHA }}
+          path: repo
+          persist-credentials: false
+      - uses: ./repo/.github/actions/setup-go
+      - uses: ./repo/.github/actions/setup-rust
+        with:
+          cache-workspaces: 'repo -> target'
+          cache-workspace-crates: 'true'
+      - name: Install native binding prerequisites
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o APT::Update::Error-Mode=any update
+          sudo apt-get install -y --no-install-recommends libssl-dev libseccomp-dev protobuf-compiler pkg-config zstd
+      - name: Verify matching runtime provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          actual=$(gh api "repos/boxlite-ai/boxlite/actions/runs/$RUNTIME_RUN" --jq .head_sha)
+          test "$actual" = "$SOURCE_SHA"
+      - uses: actions/download-artifact@v4
+        with:
+          repository: boxlite-ai/boxlite
+          run-id: ${{ env.RUNTIME_RUN }}
+          github-token: ${{ github.token }}
+          name: test-runtime-linux-x64-gnu
+          path: runtime-input
+      - name: Assemble matching runtime
+        working-directory: repo
+        run: |
+          mkdir -p target/debug/runtime
+          tar --zstd -xf ../runtime-input/runtime.tar.zst -C target/debug/runtime
+          printf 'BOXLITE_RUNTIME_DIR=%s\n' "$PWD/target/debug/runtime" >> "$GITHUB_ENV"
+      - name: Apply and fingerprint test sources
+        working-directory: repo
+        env:
+          PATCH_B64: ${{ inputs.patch_b64 }}
+          PATCH_SHA256: ${{ inputs.patch_sha256 }}
+        run: python3 ../automation/.github/scripts/runner-fixture-evidence.py prepare
+      - name: Build current native Go library
+        working-directory: repo
+        run: make build:go:archive GO_CARGO_FEATURES='--features test-support'
+      - name: Grant KVM access
+        run: |
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+      - name: Validate fixture behavior
+        working-directory: repo
+        run: python3 ../automation/.github/scripts/runner-fixture-evidence.py test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runner-fixture-evidence-${{ inputs.phase }}
+          path: evidence
+          if-no-files-found: warn
+          retention-days: 7
