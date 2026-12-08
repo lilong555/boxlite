@@ -127,7 +127,10 @@ def test():
         raise AssertionError('Unknown phase')
     expected = json.loads((EVIDENCE / 'source.json').read_text())['files']
     assert all(hashlib.sha256((ROOT / n).read_bytes()).hexdigest() == d for n, d in expected.items())
-    assert not git('diff', '--name-only'), 'Build or test changed tracked source'
+    generated = git('diff', '--name-only').splitlines()
+    save('build-generated-files.json', generated)
+    (EVIDENCE / 'build-generated.patch').write_text(git('diff', '--binary') + '\n')
+    assert set(generated) <= {'sdks/c/include/boxlite.h'}, generated
     save('result.json', {'phase': phase, 'result': 'expected baseline failures observed' if phase == 'baseline' else 'fixed checks passed'})
 
 
